@@ -1,4 +1,15 @@
-# v2.5.0–v2.5.5 — change summary (review guide)
+# v2.5.0–v2.5.6 — change summary (review guide)
+
+## v2.5.6 — file replacements, removal checks and Telegram results
+- One disappearing file and one new file with a unique matching title in the
+  same course can now produce a single **FILE REPLACED** notice. This is an
+  inference, not a comparison of file contents. Different known sections,
+  duplicate resource titles and ordinary same-ID updates are not paired.
+- **FILE REMOVED** requires two successful course scans with the item absent.
+  A return cancels the pending removal. Incomplete scans leave that course alone.
+- Telegram logs now distinguish accepted, incomplete and unattempted sends per
+  recipient. A failed private copy raises a warning, not a repeat group post.
+  See [RUNBOOK.md](RUNBOOK.md) for retry behavior and limits.
 
 ## v2.5.5 — assignment deadline changes in both directions
 - Existing assignments now alert the group when the due date moves **earlier** or

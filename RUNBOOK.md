@@ -1,4 +1,4 @@
-# RUNBOOK — Moodle Cloud Monitor v2.5.0
+# RUNBOOK — Moodle Cloud Monitor v2.5.6
 
 **What it is:** every ~10 minutes, a GitHub Actions job checks Cihan University's
 e-learning system (moodle.duhokcihan.edu.krd) for your course files, deadlines
@@ -40,6 +40,42 @@ GitHub → repo → Settings → Secrets and variables → Actions
 - A failed topic send fails the run and does not save those updates; correct the
   setting or disable routing, then the next run retries. With multiple message
   chunks, a chunk sent before the failure could be repeated on retry.
+
+## File changes and temporary gaps
+- A changed timestamp on the same module ID is a **FILE UPDATED** alert. If a
+  resource disappears and a new ID has the same unique title in that course,
+  expect one **FILE REPLACED** alert instead of a new/deleted pair. Both known
+  sections must agree. Case and whitespace don't matter; numbers and extensions do.
+  The match is inferred, not a byte comparison. Old records may lack a section.
+  Replacement downloads use Moodle's browser link and may require sign-in.
+- Otherwise new content is announced immediately. A missing item stays in memory
+  silently until the **second successful scan of that course** still finds it
+  absent. If it returns first, the count resets. A removal means no longer
+  listed, not proof of deletion. Two real absences can still be temporary.
+- A failed request, missing modules list or empty sections response does not
+  count. A valid section with `modules: []` does. Other courses keep running.
+  A first scan after upgrade may save section information without a notification.
+
+## Reading Telegram results
+In the GitHub Actions run log, look for lines such as:
+
+```text
+Moodle topic: 2/2 accepted
+private #1: 1/2 accepted
+Telegram accepted all chunks for 1/2 chats.
+```
+
+These are message **chunks**, not Moodle events. Labels follow `CHAT_ID` order
+within each category; duplicate recipients are counted once. Only an explicit
+`ok: true` from the relay counts. This does not prove a device displayed the
+message. A timeout can mean the actual outcome is unknown.
+
+The topic goes first. On topic failure, later sends are marked unattempted;
+the run fails before saving. Other recipient failures raise Actions warnings,
+not a repeat of successful group posts. The normal state save still happens,
+so a failed private copy is **not automatically retried**. Check the recipient
+list and whether the bot can message that chat. Preview and grade results are
+reported separately and remain private.
 
 ## Assignment deadline changes
 When a professor changes an existing assignment's due date, **both** earlier and
