@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================
-# goldilocks.py — Moodle Cloud Monitor v2.5.0
+# goldilocks.py — Moodle Cloud Monitor v2.5.6
 # Single-owner edition: watches YOUR courses, deadlines and
 # timetable, plus (privately) YOUR grades — and reports to
 # Telegram. State lives in Supabase. Loud when broken.
@@ -21,6 +21,7 @@
 #   - v2.5.3: content-only file scanner + quiz lifecycle (new/updated/removed)
 #   - v2.5.4: opt-in single-topic delivery for one group
 #   - v2.5.5: notify on earlier and later assignment due dates
+#   - v2.5.6: file replacements, two-scan removals and per-chat results
 #   - Explicit User-Agent on all requests (Cloudflare-friendly)
 # ==============================================================
 
@@ -34,9 +35,10 @@ import json
 import html
 import sys
 from bs4 import BeautifulSoup
+from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
-__version__ = "2.5.5"
+__version__ = "2.5.6"
 
 # ==========================================
 # 1. SETUP & CONFIGURATION (no silent fallbacks)
@@ -143,13 +145,64 @@ async def send_telegram(session, message, target_chat, message_thread_id=None):
         payload["message_thread_id"] = message_thread_id
     try:
         result = await fetch_data(session, TELEGRAM_URL, post_data=payload)
-        if isinstance(result, dict) and result.get("ok") is False:
-            raise RuntimeError(result.get("description", "Telegram rejected the message"))
+        status = result.get('ok') if isinstance(result, dict) else None
+        if status is not True:
+            print('⚠️ Telegram rejected the message.' if status is False else
+                  '⚠️ Unconfirmed Telegram response.')
+            return False
         await asyncio.sleep(1)
         return True
-    except Exception as e:
-        print(f"⚠️ Telegram send failed (chat {target_chat}): {type(e).__name__}: {e}")
+    except Exception as exc:
+        # Request errors can contain the bot URL. Never print raw exception text.
+        print(f'⚠️ Telegram send unconfirmed ({type(exc).__name__}).')
         return False
+
+
+def broadcast_targets():
+    """Unique recipients with non-identifying log labels; send the topic first."""
+    targets = []
+    counts = {'private': 0, 'group': 0}
+    for chat in dict.fromkeys(CHAT_IDS):
+        thread = topic_thread_for(chat)
+        if thread is not None:
+            targets.insert(0, (chat, thread, 'Moodle topic'))
+        else:
+            kind = 'group' if chat.startswith(('-', '@')) else 'private'
+            counts[kind] += 1
+            targets.append((chat, None, f'{kind} #{counts[kind]}'))
+    return targets
+
+
+async def deliver_chunks(session, chunks, targets):
+    """Count API acceptances, not intended sends or device-level delivery."""
+    topic_failed = False
+    complete = 0
+    for chat, thread, label in targets:
+        attempted = accepted = 0
+        if not topic_failed:
+            for msg in chunks:
+                attempted += 1
+                if await send_telegram(session, msg, chat, message_thread_id=thread):
+                    accepted += 1
+                elif thread is not None:
+                    topic_failed = True
+                    break
+        success = accepted == len(chunks)
+        complete += int(success)
+        prefix = '' if success else '::warning::'
+        remaining = len(chunks) - attempted
+        suffix = f'; {remaining} unattempted' if remaining else ''
+        print(f'{prefix}{label}: {accepted}/{len(chunks)} accepted{suffix}')
+
+    if not targets:
+        print('::warning::No broadcast recipients configured; no messages sent.')
+    else:
+        print(f'Telegram accepted all chunks for {complete}/{len(targets)} chats.')
+    if topic_failed:
+        await send_alert_dedup(session, '🚨 <b>MOODLE TOPIC DELIVERY FAILED</b>\n'
+                               'State was not saved; the next run will retry the updates. '
+                               'Check the topic settings and run log.')
+        raise SystemExit(1)
 
 async def send_alert_dedup(session, text):
     """Admin alert with de-dupe: if the previous run also failed, stay quiet (no spam)."""
@@ -564,6 +617,138 @@ def format_iraq_time(timestamp):
     dt = datetime.datetime.fromtimestamp(timestamp, tz=IRAQ_TZ)
     return f"\n⏳ Modified: {dt.strftime('%A, %b %d, %Y at %I:%M %p')}"
 
+def content_link(fileurl):
+    """Existing new-content and update links."""
+    html_link = ""
+    if fileurl:
+        if "webservice/pluginfile.php" in fileurl:
+            direct_url = fileurl + (f"&token={API_TOKEN}" if "?" in fileurl else f"?token={API_TOKEN}")
+            html_link = f"\n⬇️ <a href='{direct_url}'>Tap to Download File</a>"
+        else:
+            html_link = f"\n🌐 <a href='{fileurl}'>Tap to Open Link</a>"
+    return html_link
+
+
+def course_snapshot(sections):
+    """Validate a whole course before changing its state. Never store links."""
+    if not isinstance(sections, list) or not sections:
+        raise ValueError('No course sections')
+    current, display, activities = {}, {}, set()
+    for section in sections:
+        if not isinstance(section.get('modules'), list):
+            raise ValueError('Missing modules')
+        topic = safe_html(section.get('name', 'General Topic'))
+        for mod in section['modules']:
+            mid = str(mod['id'])
+            kind = mod['modname']
+            if (not mid.isdecimal() or int(mid) < 1 or mid in current or mid in activities
+                    or not isinstance(kind, str) or not kind.strip()):
+                raise ValueError('Incomplete or duplicate module')
+            if kind not in CONTENT_MODULES:
+                activities.add(mid)
+                continue
+            contents = mod.get('contents', [])
+            if not isinstance(contents, list) or not isinstance(mod['name'], str):
+                raise ValueError('Incomplete content')
+            first = contents[0] if contents else {}
+            name = safe_html(format_file_name(mod['name'], kind))
+            entry = {'time': first.get('timemodified', 0), 'name': name, 'type': kind}
+            if section.get('id') is not None:
+                entry['section'] = str(section['id'])
+            elif section.get('name'):
+                entry['section'] = 'name:' + topic
+            current[mid] = entry
+            display[mid] = (topic, first.get('fileurl') or mod.get('url', ''))
+    return current, display, activities
+
+
+def unique_resources(entries):
+    """Index the entire snapshot, including unchanged namesakes, not just the diff."""
+    index = {}
+    for mid, entry in entries.items():
+        if entry.get('type') != 'resource':
+            continue
+        # v2.5.5 stores HTML-escaped names with a '📄 File: ' (or similar) prefix.
+        title = entry.get('name', '').partition(': ')[2]
+        key = ' '.join(html.unescape(title).casefold().split())
+        if key and key != 'unknown file':
+            index[key] = mid if key not in index else None
+    return index
+
+
+def file_replacements(previous, current):
+    old_titles = unique_resources(previous)
+    pairs = {}
+    for title, new_id in unique_resources(current).items():
+        old_id = old_titles.get(title)
+        if not old_id or not new_id or old_id in current or new_id in previous:
+            continue
+        before, after = previous[old_id].get('section'), current[new_id].get('section')
+        if before and after and before != after:
+            continue
+        pairs[new_id] = old_id
+    return pairs
+
+
+def replacement_link(fileurl):
+    """Use the browser download for Moodle files, never an API credential."""
+    if not fileurl:
+        return ''
+    url = urlsplit(fileurl)
+    if url.scheme not in ('https', 'http') or not url.hostname or url.username is not None:
+        return ''
+    if url.path.startswith('/webservice/pluginfile.php/'):
+        url = url._replace(path=url.path.removeprefix('/webservice'), query='', fragment='')
+    elif any(k.casefold() in ('token', 'wstoken') for k, _ in parse_qsl(url.query)):
+        return ''
+    return f"\n⬇️ <a href='{html.escape(url.geturl())}'>Tap to Download File</a>"
+
+
+def reconcile_files(stored, sections, course_name):
+    """Build new state and notices locally. The caller commits both or neither."""
+    current, display, activities = course_snapshot(sections)
+    if isinstance(stored, list):
+        stored = {str(mid): 0 for mid in stored}
+    previous = {}
+    for mid, value in stored.items():
+        entry = value if isinstance(value, dict) else {'time': value}
+        # Activities belong to the deadline scanner. Drop legacy records silently.
+        if mid in activities or entry.get('type', 'resource') not in CONTENT_MODULES:
+            continue
+        if not entry.get('name', '').startswith('📥 Assignment:'):
+            previous[mid] = entry
+
+    pairs = file_replacements(previous, current)
+    notices = []
+    for mid, entry in current.items():
+        old = previous.get(mid)
+        date = ''
+        if mid in pairs:
+            label = '🔄 <b>FILE REPLACED:</b>'
+        elif old is None:
+            label = '📢 <b>NEW CONTENT:</b>'
+        elif old.get('time') != entry['time'] and (old.get('time') or 'name' in old):
+            label = '🔄 <b>FILE UPDATED:</b>'
+            date = format_iraq_time(entry['time'])
+        else:
+            continue  # The fresh entry also resets a pending miss or adopts an old ID.
+        topic, fileurl = display[mid]
+        link = replacement_link(fileurl) if mid in pairs else content_link(fileurl)
+        notices.append(f"{label} {course_name}\n📂 Topic: {topic}\n{entry['name']}{date}{link}")
+
+    retired = set(pairs.values())
+    for mid, entry in previous.items():
+        if mid in current or mid in retired:
+            continue
+        if not entry.get('miss'):
+            current[mid] = {**entry, 'miss': 1}
+            continue
+        name = entry.get('name', 'Unknown File')
+        notices.append(f'🗑️ <b>FILE REMOVED:</b> {course_name}\n{name}\n'
+                       'This item is no longer listed on Moodle.')
+    return current, notices
+
+
 async def scan_moodle(memory, notifications, session):
     print("🔍 Scanning Moodle for files...")
     updates_found = False
@@ -590,95 +775,28 @@ async def scan_moodle(memory, notifications, session):
             SERVER_NOTES.append("Moodle: course list failed")
             return False, False
 
+        files = memory['files']
+        seen_courses = set()
         for course in courses:
-            course_id = str(course['id'])
-            course_name = safe_html(course['fullname'])
-            if course_id in IGNORE_COURSES: continue
-
-            if course_id not in memory["files"]: memory["files"][course_id] = {}
-            elif isinstance(memory["files"][course_id], list):
-                memory["files"][course_id] = {str(mid): 0 for mid in memory["files"][course_id]}
-
             try:
-                content_data = await fetch_data(session, MOODLE_URL, post_data={
+                course_id = str(course['id'])
+                if course_id in IGNORE_COURSES or course_id in seen_courses:
+                    continue
+                seen_courses.add(course_id)
+                course_name = safe_html(course['fullname'])
+                sections = await fetch_data(session, MOODLE_URL, post_data={
                     "wstoken": API_TOKEN, "wsfunction": "core_course_get_contents",
                     "moodlewsrestformat": "json", "courseid": course_id
                 })
-                fetched_mod_ids = set()
-
-                if isinstance(content_data, list):
-                    for section in content_data:
-                        section_name = safe_html(section.get("name", "General Topic"))
-                        for mod in section.get("modules", []):
-                            mod_id = str(mod.get("id"))
-                            mod_name = mod.get("name", "Unknown File")
-                            mod_type = mod.get("modname", "resource")
-
-                            # Content-only: activity modules (assign, quiz, feedback,
-                            # choice, lesson, workshop...) are owned by the deadline
-                            # scanner and would duplicate its messages — skip them.
-                            # Legacy entries are cleaned up silently.
-                            if mod_type not in CONTENT_MODULES:
-                                if mod_id in memory["files"][course_id]:
-                                    del memory["files"][course_id][mod_id]
-                                    updates_found = True
-                                    print(f"🧹 Removed legacy activity entry: {mod_type} {mod_id}")
-                                continue
-
-                            fetched_mod_ids.add(mod_id)
-
-                            time_modified = 0
-                            fileurl = ""
-                            if "contents" in mod and len(mod["contents"]) > 0:
-                                time_modified = mod["contents"][0].get("timemodified", 0)
-                                fileurl = mod["contents"][0].get("fileurl", "")
-                            elif "url" in mod:
-                                fileurl = mod["url"]
-
-                            # Download links keep the Moodle token — owner's informed choice.
-                            html_link = ""
-                            if fileurl:
-                                if "webservice/pluginfile.php" in fileurl:
-                                    direct_url = fileurl + (f"&token={API_TOKEN}" if "?" in fileurl else f"?token={API_TOKEN}")
-                                    html_link = f"\n⬇️ <a href='{direct_url}'>Tap to Download File</a>"
-                                else:
-                                    html_link = f"\n🌐 <a href='{fileurl}'>Tap to Open Link</a>"
-
-                            old_data = memory["files"][course_id].get(mod_id)
-                            old_time = old_data.get("time", 0) if isinstance(old_data, dict) else (old_data if old_data is not None else None)
-                            formatted_name = safe_html(format_file_name(mod_name, mod_type))
-
-                            if old_time is None:
-                                memory["files"][course_id][mod_id] = {"time": time_modified, "name": formatted_name, "type": mod_type}
-                                updates_found = True
-                                notifications.append(f"📢 <b>NEW CONTENT:</b> {course_name}\n📂 Topic: {section_name}\n{formatted_name}{html_link}")
-                            elif time_modified != old_time:
-                                memory["files"][course_id][mod_id] = {"time": time_modified, "name": formatted_name, "type": mod_type}
-                                updates_found = True
-                                date_str = format_iraq_time(time_modified)
-                                notifications.append(f"🔄 <b>FILE UPDATED:</b> {course_name}\n📂 Topic: {section_name}\n{formatted_name}{date_str}{html_link}")
-
-                    missing_files = []
-                    for old_mod_id, old_mod_data in list(memory["files"][course_id].items()):
-                        if old_mod_id not in fetched_mod_ids:
-                            fname = old_mod_data.get("name", "Unknown File") if isinstance(old_mod_data, dict) else "Unknown File"
-                            stored_type = old_mod_data.get("type") if isinstance(old_mod_data, dict) else None
-                            # Activity entries (or pre-v2.5.3 legacy ones) are dropped
-                            # silently — the deadline scanner owns activity lifecycle,
-                            # so never report a FILE REMOVED for them.
-                            if (stored_type is not None and stored_type not in CONTENT_MODULES) or fname.startswith("📥 Assignment:"):
-                                del memory["files"][course_id][old_mod_id]
-                                updates_found = True
-                                continue
-                            missing_files.append((old_mod_id, fname))
-
-                    for missing_id, missing_name in missing_files:
-                        notifications.append(f"🗑️ <b>FILE REMOVED:</b> {course_name}\n{missing_name}\n✅ The professor has deleted this file.")
-                        del memory["files"][course_id][missing_id]
-                        updates_found = True
-
-            except Exception as e:
-                print(f"⚠️ Internal File Sync Error for course {course_id}: {e}")
+                stored = files.get(course_id, {})
+                next_files, notices = reconcile_files(stored, sections, course_name)
+            except Exception as exc:
+                print(f"⚠️ Course file scan skipped ({type(exc).__name__}); retained prior state.")
+                continue
+            if next_files != stored:
+                files[course_id] = next_files
+                updates_found = True
+            notifications.extend(notices)
 
         return updates_found, True
     except Exception as e:
@@ -896,37 +1014,17 @@ async def main():
         # Broadcasts — healthy scanners only
         group_notifs = (n_moodle if moodle_ok else []) + (n_timetable if timetable_ok else []) + (n_deadlines if deadlines_ok else [])
         if group_notifs:
+            chunks = chunk_messages(group_notifs)
             if QUIET_RUN:
-                # Preview mode: the group is skipped; everything comes to YOU to check the format.
-                chunks = chunk_messages(group_notifs)
                 chunks[0] += "\n\n🔍 <i>Preview mode — these normally go to the group.</i>"
-                for msg in chunks:
-                    await send_telegram(session, msg, ADMIN_CHAT_ID)
-                memory_changed = True
-                print(f"🛰️ PREVIEW: sent {len(group_notifs)} update(s) to admin only (group skipped).")
+                targets = [(ADMIN_CHAT_ID, None, 'PREVIEW (admin only)')]
             else:
-                # Try the topic group first. If it rejects the thread ID, do not
-                # save the new baseline: alert the admin and retry next run.
-                targets = CHAT_IDS
-                if TOPIC_ENABLED:
-                    targets = sorted(CHAT_IDS, key=lambda chat: chat != TOPIC_CHAT_ID)
-                for msg in chunk_messages(group_notifs):
-                    for target in targets:
-                        thread_id = topic_thread_for(target)
-                        sent = await send_telegram(session, msg, target, message_thread_id=thread_id)
-                        if thread_id is not None and not sent:
-                            await send_alert_dedup(session, "🚨 <b>MOODLE TOPIC DELIVERY FAILED</b>\n"
-                                                  "Group alerts could not be delivered to the configured topic. "
-                                                  "State was not saved; they will be retried on the next run. "
-                                                  "Check the topic settings and the run log.")
-                            raise SystemExit(1)
-                memory_changed = True
-                print(f"✅ Broadcasted {len(group_notifs)} update(s) to {len(CHAT_IDS)} chat(s).")
-        if grade_notifications and grades_ok:
-            for msg in grade_notifications:
-                await send_telegram(session, msg, ADMIN_CHAT_ID)
+                targets = broadcast_targets()
+            await deliver_chunks(session, chunks, targets)
             memory_changed = True
-            print(f"🎓 Sent {len(grade_notifications)} grade notice(s) to admin.")
+        if grade_notifications and grades_ok:
+            await deliver_chunks(session, grade_notifications, [(ADMIN_CHAT_ID, None, 'Grades (admin only)')])
+            memory_changed = True
 
         if memory_changed or any_updates:
             if await save_memory(session, memory):
