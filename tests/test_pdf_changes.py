@@ -73,7 +73,7 @@ class PDFTests(unittest.IsolatedAsyncioTestCase):
             _, (note,) = await self.scan(self.resource(1, 200))
             self.assertIn('FILE UPDATED', note)
             self.assertIn('page 1', note)
-            self.assertNotIn('fake-token', note)
+            self.assertIn('token=fake-token', note)
             self.assertEqual(2, read.await_count)
 
     async def test_failed_update_discards_stale_comparison(self):

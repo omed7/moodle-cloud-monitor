@@ -36,14 +36,13 @@ class FileLifecycle(unittest.IsolatedAsyncioTestCase):
         old = {'name': '📄 File: The Visual Village &amp; Maps', 'time': 4, 'type': 'resource'}
         self.memory['files']['1'] = {'11': old}
         new = item(12, 'THE  Visual Village & Maps')
-        new['contents'][0]['fileurl'] += '?x=1&y=2'
+        new['contents'][0]['fileurl'] = 'https://example.invalid/webservice/pluginfile.php/12/course/file.pdf?x=1&y=2'
         current = [section(new)]
         notice, = await self.scan(current)
         self.assertIn('FILE REPLACED', notice)
         self.assertIn('Topic 4', notice)
         self.assertIn('Village &amp; Maps', notice)
-        self.assertIn('12.pdf?x=1&amp;y=2', notice)
-        self.assertNotIn('fake-token', notice)
+        self.assertIn('file.pdf?x=1&amp;y=2&amp;token=fake-token', notice)
         self.assertEqual(['12'], list(self.memory['files']['1']))
         self.assertEqual([], await self.scan(current))
         self.assertEqual([], await self.scan(current))
@@ -55,8 +54,7 @@ class FileLifecycle(unittest.IsolatedAsyncioTestCase):
         new['contents'][0]['fileurl'] = 'https://example.invalid/webservice/pluginfile.php/2/new.pdf'
         notice, = await self.scan([section(new)])
         self.assertIn('FILE REPLACED', notice)
-        self.assertIn('new.pdf', notice)
-        self.assertNotIn('fake-token', notice)
+        self.assertIn('new.pdf?token=fake-token', notice)
         self.assertNotIn('fileurl', json.dumps(self.memory))
 
     async def test_return_resets_patience_and_same_id_change_is_an_update(self):

@@ -8,9 +8,10 @@ and timetable changes — plus your grades — and messages Telegram.
 - No new settings, database tables or manual reset. Leave the existing state in
   place. The first scans adopt assignment details, folder inventories and PDF
   baselines without posting them. Real changes can still alert during rollout.
-  Assignment text is stored as plain text for before/after notices. Browser
-  downloads require each student's own Moodle session; the bot does not edit
-  links already sent in older messages.
+  Assignment text is stored as plain text for before/after notices. New file
+  notifications include your Moodle API token on same-site file-download links
+  (per your approval for the trusted group); external links receive no token.
+  Older messages are not edited.
 - Changed schedule grids are confirmed on two successful observations before
   replacing the grid. Common periods are compared; new slot keys are adopted.
   An incomplete or empty response does not count as a cancellation.
