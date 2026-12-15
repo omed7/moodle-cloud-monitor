@@ -12,8 +12,9 @@
   cancellations and additions without announcing a change of lecturer.
 - **v2.6.2:** Compare page counts or readable page text on eligible PDF updates.
   No finding, unsupported PDF or missing baseline? Send the ordinary update only.
-  Background indexing is silent. All new Moodle file links use browser sign-in,
-  superseding older token-bearing download links. See [RUNBOOK.md](RUNBOOK.md).
+  Background indexing is silent. Same-site Moodle file links include the API
+  token for trusted group recipients, as explicitly approved by the owner;
+  external links do not receive it. See [RUNBOOK.md](RUNBOOK.md).
 
 ## v2.5.6 — file replacements, removal checks and Telegram results
 - One disappearing file and one new file with a unique matching title in the

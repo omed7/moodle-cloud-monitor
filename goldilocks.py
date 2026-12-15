@@ -40,7 +40,7 @@ import json
 import html
 import sys
 from bs4 import BeautifulSoup
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 __version__ = "2.6.2"
@@ -661,11 +661,18 @@ def format_iraq_time(timestamp):
     return f"\n⏳ Modified: {dt.strftime('%A, %b %d, %Y at %I:%M %p')}"
 
 def content_link(fileurl):
-    """Use a browser link so recipients sign in as themselves."""
-    link = replacement_link(fileurl)
-    if link and '/pluginfile.php/' not in urlsplit(fileurl).path:
-        return link.replace('Tap to Download File', 'Tap to Open Link').replace('⬇️', '🌐')
-    return link
+    """Download Moodle files with the bot token, as authorized for the trusted group."""
+    if not fileurl:
+        return ''
+    url = urlsplit(fileurl)
+    site = urlsplit(SITE_URL)
+    if (url.scheme == 'https' and url.netloc.casefold() == site.netloc.casefold()
+            and (url.path.startswith('/webservice/pluginfile.php/')
+                 or url.path.startswith('/pluginfile.php/'))):
+        return replacement_link(fileurl)
+    if url.scheme in ('https', 'http') and url.hostname and not url.username:
+        return f"\n🌐 <a href='{html.escape(fileurl, quote=True)}'>Tap to Open Link</a>"
+    return ''
 
 
 def course_snapshot(sections):
@@ -732,17 +739,21 @@ def file_replacements(previous, current):
 
 
 def replacement_link(fileurl):
-    """Use the browser download for Moodle files, never an API credential."""
-    if not fileurl:
+    """Attach the owner's Moodle token only to same-site plugin-file links."""
+    if not fileurl or not API_TOKEN:
         return ''
     url = urlsplit(fileurl)
-    if url.scheme not in ('https', 'http') or not url.hostname or url.username is not None:
+    site = urlsplit(SITE_URL)
+    if (url.scheme != 'https' or url.netloc.casefold() != site.netloc.casefold()
+            or url.username is not None
+            or not (url.path.startswith('/webservice/pluginfile.php/')
+                    or url.path.startswith('/pluginfile.php/'))):
         return ''
-    if url.path.startswith('/webservice/pluginfile.php/'):
-        url = url._replace(path=url.path.removeprefix('/webservice'), query='', fragment='')
-    elif any(k.casefold() in ('token', 'wstoken') for k, _ in parse_qsl(url.query)):
-        return ''
-    return f"\n⬇️ <a href='{html.escape(url.geturl())}'>Tap to Download File</a>"
+    query = [(key, value) for key, value in parse_qsl(url.query, keep_blank_values=True)
+             if key.casefold() not in ('token', 'wstoken')]
+    query.append(('token', API_TOKEN))
+    url = url._replace(query=urlencode(query), fragment='')
+    return f"\n⬇️ <a href='{html.escape(url.geturl(), quote=True)}'>Tap to Download File</a>"
 
 
 def reconcile_files(stored, sections, course_name, jobs=None, offset=0):

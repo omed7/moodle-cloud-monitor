@@ -43,12 +43,18 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
             {'id': 2, 'contacts': [{'fullname': 'Ana Jones'}]}]})
         self.assertEqual(notes, await self.m.label_courses(notes, {}, {'math': '2'}, None))
 
-    def test_moodle_download_is_a_browser_link_not_a_shared_login(self):
+    def test_moodle_download_uses_the_owner_token_only_for_the_moodle_domain(self):
         url = 'https://example.invalid/webservice/pluginfile.php/3/course/slides.pdf?forcedownload=1'
         link = self.m.content_link(url)
-        self.assertIn('https://example.invalid/pluginfile.php/3/course/slides.pdf', link)
-        self.assertNotIn('fake-token', link)
-        self.assertNotIn('token=', link)
+        self.assertIn('slides.pdf?forcedownload=1&amp;token=fake-token', link)
+        self.assertNotIn('wstoken=', link)
+        external = self.m.content_link('https://attacker.invalid/webservice/pluginfile.php/3/slides.pdf')
+        self.assertNotIn('fake-token', external)
+        insecure = self.m.content_link(
+            'http://example.invalid/webservice/pluginfile.php/3/slides.pdf')
+        self.assertNotIn('fake-token', insecure)
+        self.assertEqual('', self.m.replacement_link(
+            'https://example.invalid.evil/webservice/pluginfile.php/3/slides.pdf'))
 
     async def test_legacy_superset_of_slots_no_longer_breaks_the_scan(self):
         before = {'Sun (old time)': 'A', 'Sun (9)': 'A', 'Sun (10)': 'B'}
