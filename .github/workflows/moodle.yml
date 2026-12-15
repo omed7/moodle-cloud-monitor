@@ -30,7 +30,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install Dependencies
-        run: pip install aiohttp==3.14.3 beautifulsoup4==4.15.0
+        run: pip install aiohttp==3.14.3 beautifulsoup4==4.15.0 pypdf==7.4.0
 
       - name: Run Monitor
         env:

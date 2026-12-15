@@ -67,8 +67,8 @@ def compare(old, new):
         lines = [f'🔄 <b>{title}</b>']
         for source in path:
             dest = moves[source]
-            _, name, old_room = left[source]
-            new_room = right[dest][2]
+            old_room = left[source][2]
+            _, name, new_room = right[dest]
             lines.extend([f'📚 {name}', f'{slot_label(source)} → <b>{slot_label(dest)}</b>'])
             if old_room != new_room:
                 lines.append(f'🏫 {old_room or "Not listed"} → {new_room or "Not listed"}')

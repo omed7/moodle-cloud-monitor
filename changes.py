@@ -40,7 +40,11 @@ def changes(old, new, patience=False):
 def assignment(task, previous, entry, deadline):
     """Adopt new fields silently on upgrade. Absent fields are not explicit removals."""
     edits = [deadline] if deadline else []
-    if previous.get('name') and previous['name'] != entry['name']:
+    # v2.5.6 only refreshed stored titles when the deadline changed.
+    if (previous.get('track_title') or previous != entry or 'intro' in task
+            or 'introattachments' in task):
+        entry['track_title'] = True
+    if previous.get('track_title') and previous.get('name') and previous['name'] != entry['name']:
         edits.append(('🏷️ ASSIGNMENT RENAMED', f"{previous['name']} → {entry['name']}"))
     if isinstance(task.get('intro'), str):
         entry['instructions'] = cards.text_only(task['intro'])

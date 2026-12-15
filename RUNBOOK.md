@@ -1,15 +1,40 @@
-# RUNBOOK — Moodle Cloud Monitor v2.5.6
+# RUNBOOK — Moodle Cloud Monitor v2.6.2
 
-**What it is:** every ~10 minutes, a GitHub Actions job checks Cihan University's
+**What it is:** on each external trigger, a GitHub Actions job checks Cihan University's
 e-learning system (moodle.duhokcihan.edu.krd) for your course files, deadlines
 and timetable changes — plus your grades — and messages Telegram.
+
+## Upgrading from v2.5.6
+- No new settings, database tables or manual reset. Leave the existing state in
+  place. The first scans adopt assignment details, folder inventories and PDF
+  baselines without posting them. Real changes can still alert during rollout.
+  Assignment text is stored as plain text for before/after notices. Browser
+  downloads require each student's own Moodle session; the bot does not edit
+  links already sent in older messages.
+- Changed schedule grids are confirmed on two successful observations before
+  replacing the grid. Common periods are compared; new slot keys are adopted.
+  An incomplete or empty response does not count as a cancellation.
+- For standalone Moodle PDF resources, read up to three files per scan (updates
+  first). A successful baseline saves per-page text hashes, not PDFs, full PDF
+  text or download URLs. Unchanged indexed resources are not downloaded again.
+  **PDF baselines** in the Actions log reports completed and deferred work.
+  Transient parser/timeouts get one retry. A failed revision cannot reuse the
+  previous fingerprint. Each file is limited to 10 MiB and 250 pages, with
+  separate download and parser limits. Encrypted/unsupported files are skipped.
+- A same-ID update with comparable versions may show a new page count or the
+  positions where extracted text changed. Layout, images and handwriting are not
+  compared. Inconclusive comparisons do not add commentary to Telegram. Replacement
+  IDs start a new baseline. Metadata alerts continue independently.
+- Rollback: revert the release PR through GitHub, including the workflow and all
+  Python modules. Keep the Supabase row; the old scanner may discard new metadata
+  and uses its older download-link behavior. Reapplying will rebuild baselines.
 
 **Repo:** github.com/omed7/moodle-cloud-monitor — **State:** Supabase (`monitor_state`, row id=1)
 
 ## The moving parts
 | Piece | Role |
 |---|---|
-| cron-job.org | The trigger (~every 10 min) → calls GitHub |
+| cron-job.org | Calls GitHub on an externally configured schedule |
 | GitHub Actions | Runs `goldilocks.py` |
 | Supabase | The memory — what the monitor has already seen |
 | Cloudflare Worker | Relay that delivers messages to Telegram |

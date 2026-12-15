@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================
-# goldilocks.py — Moodle Cloud Monitor v2.6.0
+# goldilocks.py — Moodle Cloud Monitor v2.6.2
 # Single-owner edition: watches YOUR courses, deadlines and
 # timetable, plus (privately) YOUR grades — and reports to
 # Telegram. State lives in Supabase. Loud when broken.
@@ -15,19 +15,21 @@
 #   - Per-scanner rollback: one broken scanner no longer eats
 #     the others' alerts (state is restored, not silently saved)
 #   - No silent fallbacks for missing config, ever
-#   - Download links keep the Moodle token (owner's call; group is trusted)
+#   - Browser download links use each recipient’s Moodle sign-in
 #   - v2.5.1: deletion patience (2 consecutive runs) + silent calendar cleanup
 #   - v2.5.2: one message per assignment (file scanner skips assign modules)
 #   - v2.5.3: content-only file scanner + quiz lifecycle (new/updated/removed)
 #   - v2.5.4: opt-in single-topic delivery for one group
 #   - v2.5.5: notify on earlier and later assignment due dates
 #   - v2.5.6: file replacements, two-scan removals and per-chat results
+#   - v2.6.2: adaptive cards, lecture/assignment/folder changes, PDF comparisons
 #   - Explicit User-Agent on all requests (Cloudflare-friendly)
 # ==============================================================
 
 import cards
 import changes
 import periods
+import pdf_changes
 import asyncio
 import aiohttp
 import os
@@ -41,7 +43,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
-__version__ = "2.6.0"
+__version__ = "2.6.2"
 
 # ==========================================
 # 1. SETUP & CONFIGURATION (no silent fallbacks)
@@ -82,7 +84,7 @@ CONTENT_MODULES = {"resource", "folder", "url", "page", "book"}
 
 TELEGRAM_URL = f"https://moodle-tele-proxy.fy20155.workers.dev/bot{BOT_TOKEN}/sendMessage"
 
-UA = "MoodleMonitor/2.5"
+UA = "MoodleMonitor/2.6"
 IRAQ_TZ = ZoneInfo("Asia/Baghdad")
 
 # Per-run reasons for strike alerts ("token rejected" vs "site down")
@@ -336,7 +338,7 @@ async def label_courses(notes, table, ids, session):
                     contact, = course['contacts']
                     if str(course['id']) == str(ids[title]):
                         name = contact['fullname'].strip()
-                        names[title] = cards.short_name(name) or name.split()[0]
+                        names[title] = cards.short_name(name)
                 except Exception:
                     pass  # Unavailable, ambiguous or incomplete: leave the name off.
             if names.get(title):
@@ -389,16 +391,16 @@ async def scan_deadlines(memory, notifications, session):
             "wstoken": API_TOKEN, "wsfunction": "mod_assign_get_assignments",
             "moodlewsrestformat": "json"
         })
-        if not isinstance(assign_data, dict) or not isinstance(assign_data.get('courses'), list):
-            SERVER_NOTES.append('Assignment list unavailable')
-            return False, False
         if isinstance(assign_data, dict) and "exception" in assign_data:
             SERVER_NOTES.append("deadlines call failed: " + str(assign_data.get("message", "unknown error")))
             print(f"🛑 Deadlines call failed: {assign_data.get('message')}")
             return False, False
 
+        if not isinstance(assign_data, dict) or not isinstance(assign_data.get('courses'), list):
+            SERVER_NOTES.append('Assignment list unavailable')
+            return False, False
         course_names = {}
-        if isinstance(assign_data, dict) and "courses" in assign_data:
+        if assign_data['courses']:
             for course_obj in assign_data["courses"]:
                 course_id = str(course_obj.get("id"))
                 course_names[course_id] = safe_html(course_obj.get("fullname", "Unknown Course"))
@@ -619,9 +621,22 @@ async def scan_timetable(memory, notifications, session):
         page_html = await fetch_data(session, TIMETABLE_URL, return_json=False)
         new_timetable = parse_timetable(page_html)
         old_timetable = memory['timetable']
+        if not new_timetable:
+            raise ValueError('Empty timetable')
+        pending = memory.get('pending_slots')
+        if old_timetable and new_timetable.keys() != old_timetable.keys():
+            # Older releases accumulated obsolete period keys. Do not turn
+            # an incomplete parse or a revised grid into mass cancellations.
+            slots = sorted(new_timetable)
+            if pending != slots:
+                memory['pending_slots'] = slots
+                return True, True
+            # Preserve actual edits in periods present in both grids.
+            old_timetable = {s: old_timetable.get(s, v) for s, v in new_timetable.items()}
         notifications.extend(periods.compare(old_timetable, new_timetable))
+        memory.pop('pending_slots', None)
         memory['timetable'] = new_timetable
-        return new_timetable != old_timetable, True
+        return bool(pending) or new_timetable != old_timetable, True
     except Exception as e:
         SERVER_NOTES.append("timetable unreachable or layout changed")
         print(f"🚨 Timetable Scan Crash: {e}")
@@ -646,15 +661,11 @@ def format_iraq_time(timestamp):
     return f"\n⏳ Modified: {dt.strftime('%A, %b %d, %Y at %I:%M %p')}"
 
 def content_link(fileurl):
-    """Existing new-content and update links."""
-    html_link = ""
-    if fileurl:
-        if "webservice/pluginfile.php" in fileurl:
-            direct_url = fileurl + (f"&token={API_TOKEN}" if "?" in fileurl else f"?token={API_TOKEN}")
-            html_link = f"\n⬇️ <a href='{direct_url}'>Tap to Download File</a>"
-        else:
-            html_link = f"\n🌐 <a href='{fileurl}'>Tap to Open Link</a>"
-    return html_link
+    """Use a browser link so recipients sign in as themselves."""
+    link = replacement_link(fileurl)
+    if link and '/pluginfile.php/' not in urlsplit(fileurl).path:
+        return link.replace('Tap to Download File', 'Tap to Open Link').replace('⬇️', '🌐')
+    return link
 
 
 def course_snapshot(sections):
@@ -734,7 +745,7 @@ def replacement_link(fileurl):
     return f"\n⬇️ <a href='{html.escape(url.geturl())}'>Tap to Download File</a>"
 
 
-def reconcile_files(stored, sections, course_name):
+def reconcile_files(stored, sections, course_name, jobs=None, offset=0):
     """Build new state and notices locally. The caller commits both or neither."""
     current, display, activities = course_snapshot(sections)
     if isinstance(stored, list):
@@ -760,16 +771,20 @@ def reconcile_files(stored, sections, course_name):
             if note:
                 notices.append(note)
             continue
+        topic, fileurl, contents = display[mid]
+        revision = old is not None and old.get('time') != entry['time'] and (old.get('time') or 'name' in old)
+        if jobs is not None and entry['type'] == 'resource' and contents:
+            index = offset + len(notices) if old is None or revision else None
+            pdf_changes.queue(jobs, contents[0], entry, old, index)
         if mid in pairs:
             label = '🔄 <b>FILE REPLACED:</b>'
         elif old is None:
             label = '📢 <b>NEW CONTENT:</b>'
-        elif old.get('time') != entry['time'] and (old.get('time') or 'name' in old):
+        elif revision:
             label = '🔄 <b>FILE UPDATED:</b>'
             date = format_iraq_time(entry['time'])
         else:
             continue  # The fresh entry also resets a pending miss or adopts an old ID.
-        topic, fileurl, contents = display[mid]
         if entry['type'] == 'resource' and contents:
             details = cards.file_details(contents[0])
             if details:
@@ -817,6 +832,7 @@ async def scan_moodle(memory, notifications, session):
             return False, False
 
         files = memory['files']
+        jobs = []
         seen_courses = set()
         for course in courses:
             try:
@@ -832,14 +848,23 @@ async def scan_moodle(memory, notifications, session):
                     "moodlewsrestformat": "json", "courseid": course_id
                 })
                 stored = files.get(course_id, {})
-                next_files, notices = reconcile_files(stored, sections, course_name)
+                course_jobs = []
+                next_files, notices = reconcile_files(stored, sections, course_name, course_jobs,
+                                                      len(notifications))
+                jobs.extend(course_jobs)
             except Exception as exc:
                 print(f"⚠️ Course file scan skipped ({type(exc).__name__}); retained prior state.")
                 continue
             if next_files != stored:
-                files[course_id] = next_files
                 updates_found = True
+            if next_files != stored or course_jobs:
+                files[course_id] = next_files
             notifications.extend(notices)
+
+        # Refresh fingerprints only after validating every course. Jobs hold a
+        # reference to the fresh state, including when a backfill is the only edit.
+        if await pdf_changes.process(jobs, notifications, session, SITE_URL, API_TOKEN):
+            updates_found = True
 
         return updates_found, True
     except Exception as e:
