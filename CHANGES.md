@@ -1,4 +1,19 @@
-# v2.5.0–v2.5.6 — change summary (review guide)
+# v2.5.0–v2.6.2 — change summary (review guide)
+
+## v2.6.2 — combined notification and comparison release
+- **v2.6.0:** Group posts use a count only for multiple updates. Course labels
+  use the lecturer's title and first name when known. Files show size and format;
+  quiz alerts cover opening, closing, duration and attempts. Assignment notices
+  include available attachments and instructions (expandable above 50 words,
+  with an explicit preview for oversized messages).
+- **v2.6.1:** An assignment edit can combine a rename, changed instructions, file
+  changes and a deadline move. Folders report changes per file with two-scan
+  removal protection. Distinguish room changes, swaps, moves, rearrangements,
+  cancellations and additions without announcing a change of lecturer.
+- **v2.6.2:** Compare page counts or readable page text on eligible PDF updates.
+  No finding, unsupported PDF or missing baseline? Send the ordinary update only.
+  Background indexing is silent. All new Moodle file links use browser sign-in,
+  superseding older token-bearing download links. See [RUNBOOK.md](RUNBOOK.md).
 
 ## v2.5.6 — file replacements, removal checks and Telegram results
 - One disappearing file and one new file with a unique matching title in the

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================
-# goldilocks.py — Moodle Cloud Monitor v2.5.6
+# goldilocks.py — Moodle Cloud Monitor v2.6.2
 # Single-owner edition: watches YOUR courses, deadlines and
 # timetable, plus (privately) YOUR grades — and reports to
 # Telegram. State lives in Supabase. Loud when broken.
@@ -15,16 +15,21 @@
 #   - Per-scanner rollback: one broken scanner no longer eats
 #     the others' alerts (state is restored, not silently saved)
 #   - No silent fallbacks for missing config, ever
-#   - Download links keep the Moodle token (owner's call; group is trusted)
+#   - Browser download links use each recipient’s Moodle sign-in
 #   - v2.5.1: deletion patience (2 consecutive runs) + silent calendar cleanup
 #   - v2.5.2: one message per assignment (file scanner skips assign modules)
 #   - v2.5.3: content-only file scanner + quiz lifecycle (new/updated/removed)
 #   - v2.5.4: opt-in single-topic delivery for one group
 #   - v2.5.5: notify on earlier and later assignment due dates
 #   - v2.5.6: file replacements, two-scan removals and per-chat results
+#   - v2.6.2: adaptive cards, lecture/assignment/folder changes, PDF comparisons
 #   - Explicit User-Agent on all requests (Cloudflare-friendly)
 # ==============================================================
 
+import cards
+import changes
+import periods
+import pdf_changes
 import asyncio
 import aiohttp
 import os
@@ -38,7 +43,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
-__version__ = "2.5.6"
+__version__ = "2.6.2"
 
 # ==========================================
 # 1. SETUP & CONFIGURATION (no silent fallbacks)
@@ -79,7 +84,7 @@ CONTENT_MODULES = {"resource", "folder", "url", "page", "book"}
 
 TELEGRAM_URL = f"https://moodle-tele-proxy.fy20155.workers.dev/bot{BOT_TOKEN}/sendMessage"
 
-UA = "MoodleMonitor/2.5"
+UA = "MoodleMonitor/2.6"
 IRAQ_TZ = ZoneInfo("Asia/Baghdad")
 
 # Per-run reasons for strike alerts ("token rejected" vs "site down")
@@ -304,6 +309,77 @@ def assignment_time_difference(seconds):
     return ", ".join(parts) or "less than a minute"
 
 
+class CourseNotices(list):
+    def __init__(self):
+        super().__init__()
+        self.ids = {}
+
+    def register(self, course, cid):
+        k = cards.key(course)
+        self.ids[k] = cid if self.ids.get(k, cid) == cid else None
+
+
+async def label_courses(notes, table, ids, session):
+    """Decorate only the course line; a failed lookup never blocks a post."""
+    names = cards.staff(table)
+    result = []
+    for notice in notes:
+        lines = notice.split('\n')
+        pos = 0 if lines[0].startswith('📚 ') else 1
+        if len(lines) > pos and lines[pos].startswith('📚 '):
+            title = cards.key(lines[pos][2:])
+            if title not in names and ids.get(title):
+                names[title] = ''
+                try:
+                    data = await asyncio.wait_for(fetch_data(session, MOODLE_URL, post_data={
+                        'wstoken': API_TOKEN, 'wsfunction': 'core_course_get_courses_by_field',
+                        'field': 'id', 'value': ids[title], 'moodlewsrestformat': 'json'}), 3)
+                    course, = data['courses']
+                    contact, = course['contacts']
+                    if str(course['id']) == str(ids[title]):
+                        name = contact['fullname'].strip()
+                        names[title] = cards.short_name(name)
+                except Exception:
+                    pass  # Unavailable, ambiguous or incomplete: leave the name off.
+            if names.get(title):
+                lines[pos] += ' • ' + safe_html(names[title])
+        result.append('\n'.join(lines))
+    return result
+
+
+def quiz_notice(quiz, old, entry):
+    def date(value):
+        return assignment_due_label(value) if value else 'Not set'
+
+    def duration(value):
+        if not value:
+            return 'Unlimited'
+        mins, seconds = divmod(value, 60)
+        return ' '.join(s for s in [assignment_time_difference(mins * 60) if mins else '',
+                                    f'{seconds}s' if seconds else ''] if s)
+
+    rows = [('open', '🟢 Opens', date), ('timestamp', '🔴 Closes', date),
+            ('timelimit', '⏳ Duration', duration), ('attempts', '🔁 Attempts', lambda n: str(n or 'Unlimited'))]
+    changed = False
+    lines = []
+    for k, label, fmt in rows:
+        if k in ('timelimit', 'attempts'):
+            if quiz.get(k) is None:
+                if old and k in old:
+                    entry[k] = old[k]
+                continue
+            entry[k] = int(quiz[k])
+        value = fmt(entry[k])
+        if old and k in old and old[k] != entry[k]:
+            changed = True
+            value = f'{fmt(old[k])} → {value}'
+        lines.append(f'{label}: {value}')
+    if old and not changed:
+        return None
+    title = 'QUIZ UPDATED' if old else 'NEW QUIZ ADDED'
+    return '\n'.join([f'📝 <b>{title}</b>', '📚 ' + entry['course'], '📝 ' + entry['name'], *lines])
+
+
 async def scan_deadlines(memory, notifications, session):
     print("⏳ Scanning Assignments & Deadlines...")
     updates_found = False
@@ -320,14 +396,19 @@ async def scan_deadlines(memory, notifications, session):
             print(f"🛑 Deadlines call failed: {assign_data.get('message')}")
             return False, False
 
+        if not isinstance(assign_data, dict) or not isinstance(assign_data.get('courses'), list):
+            SERVER_NOTES.append('Assignment list unavailable')
+            return False, False
         course_names = {}
-        if isinstance(assign_data, dict) and "courses" in assign_data:
+        if assign_data['courses']:
             for course_obj in assign_data["courses"]:
                 course_id = str(course_obj.get("id"))
                 course_names[course_id] = safe_html(course_obj.get("fullname", "Unknown Course"))
                 if course_id in IGNORE_COURSES: continue
                 course_name = course_names[course_id]
 
+                if isinstance(notifications, CourseNotices):
+                    notifications.register(course_name, course_id)
                 for assign in course_obj.get("assignments", []):
                     assign_id = "assign_" + str(assign.get("id"))
                     fetched_event_ids.add(assign_id)
@@ -337,45 +418,36 @@ async def scan_deadlines(memory, notifications, session):
                     old_data = memory["deadlines"].get(assign_id)
                     old_timestamp = old_data.get("timestamp") if isinstance(old_data, dict) else old_data
 
-                    # RULE 1: Brand new assignment
-                    if old_timestamp is None:
-                        updates_found = True
-                        if timestamp > current_time or timestamp == 0:
-                            if timestamp > 0:
-                                dt = datetime.datetime.fromtimestamp(timestamp, tz=IRAQ_TZ)
-                                date_str = dt.strftime("%A, %b %d at %I:%M %p")
-                            else:
-                                date_str = "Open-Ended (No Due Date)"
-                            notifications.append(f"🚨 <b>NEW ASSIGNMENT ADDED</b>\n📚 {course_name}\n📝 {event_name}\n⏰ Due: {date_str}")
-                        memory["deadlines"][assign_id] = {"timestamp": timestamp, "name": event_name, "course": course_name}
-
-                    # RULE 2: Any change to an existing due date (both directions).
-                    elif timestamp != old_timestamp:
-                        updates_found = True
-                        previous = assignment_due_label(old_timestamp)
-                        current = assignment_due_label(timestamp)
-                        if old_timestamp == 0:
-                            heading = "⏰ <b>DUE DATE SET</b>"
-                            change = ""
-                        elif timestamp == 0:
-                            heading = "⏰ <b>DUE DATE REMOVED</b>"
-                            change = ""
+                    entry = {'course': course_name, 'name': event_name, 'timestamp': timestamp}
+                    previous = old_data if isinstance(old_data, dict) else {}
+                    deadline = None
+                    if old_timestamp is not None and timestamp != old_timestamp:
+                        if not old_timestamp:
+                            title, change = '⏰ DUE DATE SET', ''
+                        elif not timestamp:
+                            title, change = '⏰ DUE DATE REMOVED', ''
                         elif timestamp > old_timestamp:
-                            heading = "⏰ <b>DEADLINE EXTENDED</b>"
-                            change = f"⏳ Extended by: {assignment_time_difference(timestamp - old_timestamp)}\n"
+                            title = '🟢 DEADLINE EXTENDED'
+                            change = 'Extended by: ' + assignment_time_difference(timestamp - old_timestamp) + '\n'
                         else:
-                            heading = "⚠️ <b>DEADLINE MOVED EARLIER</b>"
-                            change = f"⏳ Shortened by: {assignment_time_difference(old_timestamp - timestamp)}\n"
-                        notifications.append(
-                            f"{heading}\n📚 {course_name}\n📝 {event_name}\n{change}"
-                            f"📅 Previous Deadline: {previous}\n📅 New Deadline: {current}"
-                        )
-                        memory["deadlines"][assign_id] = {
-                            "timestamp": timestamp, "name": event_name, "course": course_name
-                        }
+                            title = '🔴 DEADLINE MOVED EARLIER'
+                            change = 'Shortened by: ' + assignment_time_difference(old_timestamp - timestamp) + '\n'
+                        deadline = (title, f'{change}📅 Previous Deadline: {assignment_due_label(old_timestamp)}\n'
+                                           f'📅 New Deadline: {assignment_due_label(timestamp)}')
+                    edit = changes.assignment(assign, previous, entry, deadline)
+                    if old_timestamp is None:
+                        if timestamp > current_time or not timestamp:
+                            notifications.append(f'🚨 <b>NEW ASSIGNMENT</b>\n📚 {course_name}\n📝 {event_name}'
+                                                 f'\n⏰ Due: {assignment_due_label(timestamp)}{cards.task_details(assign)}')
+                    elif edit:
+                        notifications.append(edit)
+                    if entry != old_data:
+                        memory['deadlines'][assign_id] = entry
+                        updates_found = True
 
         # Quizzes have their own authoritative feed (assign-style ownership),
         # so a deleted quiz IS reported — the calendar copy is suppressed below.
+        quiz_feed_ok = False
         quiz_params = {}
         for i, (cid, cname) in enumerate([(c, n) for c, n in course_names.items() if c not in IGNORE_COURSES]):
             quiz_params[f"courseids[{i}]"] = cid
@@ -392,7 +464,10 @@ async def scan_deadlines(memory, notifications, session):
                 print(f"⚠️ Quiz feed rejected: {quiz_data.get('message')}")
                 quiz_data = None
 
-            for quiz in (quiz_data.get("quizzes", []) if isinstance(quiz_data, dict) else []):
+            quiz_feed_ok = isinstance(quiz_data, dict) and isinstance(quiz_data.get('quizzes'), list)
+            for quiz in quiz_data['quizzes'] if quiz_feed_ok else []:
+                if str(quiz.get('course')) in IGNORE_COURSES:
+                    continue
                 quiz_id = "quiz_" + str(quiz.get("id"))
                 if quiz_id in fetched_event_ids: continue
                 fetched_event_ids.add(quiz_id)
@@ -403,43 +478,21 @@ async def scan_deadlines(memory, notifications, session):
 
                 old_data = memory["deadlines"].get(quiz_id)
 
-                if not isinstance(old_data, dict) or "timestamp" not in old_data:
-                    notify = True
-                    # Already closed before we ever saw it -> adopt silently.
-                    if quiz_close and quiz_close <= current_time:
-                        notify = False
-                    else:
-                        # Already announced via its calendar event? Adopt silently.
-                        for ck, cd in list(memory["deadlines"].items()):
-                            if str(ck).startswith("cal_") and isinstance(cd, dict) and \
-                               cd.get("name") in (f"{quiz_name} closes", f"{quiz_name} opens"):
-                                del memory["deadlines"][ck]
-                                notify = False
-                                break
-                    memory["deadlines"][quiz_id] = {"timestamp": quiz_close, "name": quiz_name,
-                                                    "course": quiz_course, "open": quiz_open}
+                old = old_data if isinstance(old_data, dict) and 'timestamp' in old_data else None
+                entry = {'timestamp': quiz_close, 'name': quiz_name, 'course': quiz_course, 'open': quiz_open}
+                message = quiz_notice(quiz, old, entry)
+                if not old:
+                    for ck, cd in list(memory['deadlines'].items()):
+                        if (ck.startswith('cal_') and isinstance(cd, dict) and cd.get('course') == quiz_course
+                                and cd.get('name') in (f'{quiz_name} closes', f'{quiz_name} opens')):
+                            del memory['deadlines'][ck]
+                            message = None
+                if entry != old:
+                    memory['deadlines'][quiz_id] = entry
                     updates_found = True
-                    if notify:
-                        if quiz_close:
-                            dt = datetime.datetime.fromtimestamp(quiz_close, tz=IRAQ_TZ).strftime("%A, %b %d at %I:%M %p")
-                            notifications.append(f"📝 <b>NEW QUIZ ADDED</b>\n📚 {quiz_course}\n📝 {quiz_name}\n⏰ Closes: {dt}")
-                        else:
-                            notifications.append(f"📝 <b>NEW QUIZ ADDED</b>\n📚 {quiz_course}\n📝 {quiz_name}\n⏰ Open-ended (no close date)")
-                else:
-                    old_close = old_data.get("timestamp", 0) or 0
-                    if quiz_close != old_close:
-                        if quiz_close == 0 or quiz_close > current_time:
-                            def _fmt(t): return datetime.datetime.fromtimestamp(t, tz=IRAQ_TZ).strftime("%A, %b %d at %I:%M %p") if t else "no close date"
-                            notifications.append(f"📝 <b>QUIZ UPDATED</b>\n📚 {quiz_course}\n📝 {quiz_name}\n❌ Old close: {_fmt(old_close)}\n✅ New close: {_fmt(quiz_close)}")
-                        old_data["timestamp"] = quiz_close
-                        updates_found = True
-                    if old_data.get("open") != quiz_open:
-                        old_data["open"] = quiz_open
-                        updates_found = True
-                    if old_data.get("name") != quiz_name or old_data.get("course") != quiz_course:
-                        old_data["name"] = quiz_name
-                        old_data["course"] = quiz_course
-                        updates_found = True
+                if message and (not quiz_close or quiz_close > current_time or
+                                (old and old['timestamp'] != quiz_close)):
+                    notifications.append(message)
 
         # Scan Calendar for non-assignment events (limitnum raised so busy weeks aren't cut off)
         cal_data = await fetch_data(session, MOODLE_URL, post_data={
@@ -484,6 +537,8 @@ async def scan_deadlines(memory, notifications, session):
             is_assign = str(event_id).startswith("assign_")
             is_quiz = str(event_id).startswith("quiz_")
 
+            if is_quiz and not quiz_feed_ok:
+                continue
             # Patience: never trust a single missing run (flickers happen).
             miss = event_data.get("miss", 0)
             if miss < 2:
@@ -497,11 +552,9 @@ async def scan_deadlines(memory, notifications, session):
                 ts = event_data.get("timestamp", 0)
                 # Rule 3: removed before it was over
                 if ts > current_time or ts == 0:
-                    if is_assign:
-                        notifications.append(f"🗑️ <b>TASK DELETED</b>\n📚 {event_data.get('course','Unknown Course')}\n📝 {event_data.get('name','Unknown Task')}\n🚨 The professor has removed it before the deadline!")
-                    else:
-                        reason = "before it closed!" if ts else "from the course!"
-                        notifications.append(f"🗑️ <b>QUIZ REMOVED</b>\n📚 {event_data.get('course','Unknown Course')}\n📝 {event_data.get('name','Unknown Quiz')}\n🚨 The professor has removed it {reason}")
+                    kind = 'ASSIGNMENT' if is_assign else 'QUIZ'
+                    notifications.append(f"🗑️ <b>{kind} REMOVED</b>\n📚 {event_data.get('course','Unknown Course')}"
+                                         f"\n📝 {event_data.get('name','Unknown')}\nNo longer listed on Moodle.")
                     delete_keys.append(event_id)
                 # Rule 4: already over — silent cleanup after 7 days
                 elif ts < (current_time - 604800):
@@ -550,6 +603,8 @@ def parse_timetable(page_html):
         if first_cell in ['saturday', 'sunday', 'monday', 'tuesday', 'wednsday', 'wednesday', 'thursday', 'friday']:
             day_name = r1_cells[0].get_text(" ", strip=True)
             r2_cells = rows[i+1].find_all(['td', 'th']) if i+1 < len(rows) else []
+            if not r2_cells or len(r2_cells) < len(r1_cells) - 1:
+                raise ValueError('Missing timetable row')
             for j in range(1, len(r1_cells)):
                 time_slot = headers[j] if j < len(headers) else f"Slot_{j}"
                 subj = r1_cells[j].get_text(" ", strip=True)
@@ -565,35 +620,23 @@ async def scan_timetable(memory, notifications, session):
     try:
         page_html = await fetch_data(session, TIMETABLE_URL, return_json=False)
         new_timetable = parse_timetable(page_html)
-        old_timetable = memory["timetable"]
-        updates_found = False
-
-        for box_id, new_content in new_timetable.items():
-            old_content = old_timetable.get(box_id)
-            if old_content != new_content:
-                memory["timetable"][box_id] = new_content
-                updates_found = True
-                try:
-                    day, time_str = box_id.split(' (', 1)
-                    time_str = time_str.rstrip(')')
-                except ValueError:
-                    day = "Unknown Day"
-                    time_str = box_id
-
-                new_c = safe_html(new_content)
-                old_c = safe_html(old_content)
-
-                if old_content is None:
-                    if new_content != "Rest Hour":
-                        notifications.append(f"📅 <b>CLASS TRACKED</b>\n📆 Day: {day}\n⏰ Time: {time_str}\n✅ {new_c}")
-                else:
-                    if new_content == "Rest Hour":
-                        notifications.append(f"🛏️ <b>CLASS CANCELLED</b>\n📆 Day: {day}\n⏰ Time: {time_str}\n❌ Old: {old_c}\n✅ New: Rest Hour")
-                    elif old_content == "Rest Hour":
-                        notifications.append(f"🚨 <b>NEW CLASS ADDED</b>\n📆 Day: {day}\n⏰ Time: {time_str}\n❌ Old: Rest Hour\n✅ New: {new_c}")
-                    else:
-                        notifications.append(f"⚠️ <b>TIMETABLE CHANGED</b>\n📆 Day: {day}\n⏰ Time: {time_str}\n❌ Old: {old_c}\n✅ New: {new_c}")
-        return updates_found, True
+        old_timetable = memory['timetable']
+        if not new_timetable:
+            raise ValueError('Empty timetable')
+        pending = memory.get('pending_slots')
+        if old_timetable and new_timetable.keys() != old_timetable.keys():
+            # Older releases accumulated obsolete period keys. Do not turn
+            # an incomplete parse or a revised grid into mass cancellations.
+            slots = sorted(new_timetable)
+            if pending != slots:
+                memory['pending_slots'] = slots
+                return True, True
+            # Preserve actual edits in periods present in both grids.
+            old_timetable = {s: old_timetable.get(s, v) for s, v in new_timetable.items()}
+        notifications.extend(periods.compare(old_timetable, new_timetable))
+        memory.pop('pending_slots', None)
+        memory['timetable'] = new_timetable
+        return bool(pending) or new_timetable != old_timetable, True
     except Exception as e:
         SERVER_NOTES.append("timetable unreachable or layout changed")
         print(f"🚨 Timetable Scan Crash: {e}")
@@ -618,15 +661,11 @@ def format_iraq_time(timestamp):
     return f"\n⏳ Modified: {dt.strftime('%A, %b %d, %Y at %I:%M %p')}"
 
 def content_link(fileurl):
-    """Existing new-content and update links."""
-    html_link = ""
-    if fileurl:
-        if "webservice/pluginfile.php" in fileurl:
-            direct_url = fileurl + (f"&token={API_TOKEN}" if "?" in fileurl else f"?token={API_TOKEN}")
-            html_link = f"\n⬇️ <a href='{direct_url}'>Tap to Download File</a>"
-        else:
-            html_link = f"\n🌐 <a href='{fileurl}'>Tap to Open Link</a>"
-    return html_link
+    """Use a browser link so recipients sign in as themselves."""
+    link = replacement_link(fileurl)
+    if link and '/pluginfile.php/' not in urlsplit(fileurl).path:
+        return link.replace('Tap to Download File', 'Tap to Open Link').replace('⬇️', '🌐')
+    return link
 
 
 def course_snapshot(sections):
@@ -647,6 +686,8 @@ def course_snapshot(sections):
             if kind not in CONTENT_MODULES:
                 activities.add(mid)
                 continue
+            if kind == 'folder' and 'contents' not in mod:
+                raise ValueError('Incomplete folder')
             contents = mod.get('contents', [])
             if not isinstance(contents, list) or not isinstance(mod['name'], str):
                 raise ValueError('Incomplete content')
@@ -658,7 +699,7 @@ def course_snapshot(sections):
             elif section.get('name'):
                 entry['section'] = 'name:' + topic
             current[mid] = entry
-            display[mid] = (topic, first.get('fileurl') or mod.get('url', ''))
+            display[mid] = (topic, first.get('fileurl') or mod.get('url', ''), contents)
     return current, display, activities
 
 
@@ -704,7 +745,7 @@ def replacement_link(fileurl):
     return f"\n⬇️ <a href='{html.escape(url.geturl())}'>Tap to Download File</a>"
 
 
-def reconcile_files(stored, sections, course_name):
+def reconcile_files(stored, sections, course_name, jobs=None, offset=0):
     """Build new state and notices locally. The caller commits both or neither."""
     current, display, activities = course_snapshot(sections)
     if isinstance(stored, list):
@@ -723,18 +764,33 @@ def reconcile_files(stored, sections, course_name):
     for mid, entry in current.items():
         old = previous.get(mid)
         date = ''
+        if entry['type'] == 'folder':
+            topic, _, contents = display[mid]
+            entry['time'] = 0  # First-file order is not a folder revision.
+            note = changes.folder(contents, old, entry, course_name, topic, replacement_link)
+            if note:
+                notices.append(note)
+            continue
+        topic, fileurl, contents = display[mid]
+        revision = old is not None and old.get('time') != entry['time'] and (old.get('time') or 'name' in old)
+        if jobs is not None and entry['type'] == 'resource' and contents:
+            index = offset + len(notices) if old is None or revision else None
+            pdf_changes.queue(jobs, contents[0], entry, old, index)
         if mid in pairs:
             label = '🔄 <b>FILE REPLACED:</b>'
         elif old is None:
             label = '📢 <b>NEW CONTENT:</b>'
-        elif old.get('time') != entry['time'] and (old.get('time') or 'name' in old):
+        elif revision:
             label = '🔄 <b>FILE UPDATED:</b>'
             date = format_iraq_time(entry['time'])
         else:
             continue  # The fresh entry also resets a pending miss or adopts an old ID.
-        topic, fileurl = display[mid]
+        if entry['type'] == 'resource' and contents:
+            details = cards.file_details(contents[0])
+            if details:
+                date = '\n' + details + date
         link = replacement_link(fileurl) if mid in pairs else content_link(fileurl)
-        notices.append(f"{label} {course_name}\n📂 Topic: {topic}\n{entry['name']}{date}{link}")
+        notices.append(f"{label}\n📚 {course_name}\n📂 {topic}\n{entry['name']}{date}{link}")
 
     retired = set(pairs.values())
     for mid, entry in previous.items():
@@ -744,7 +800,7 @@ def reconcile_files(stored, sections, course_name):
             current[mid] = {**entry, 'miss': 1}
             continue
         name = entry.get('name', 'Unknown File')
-        notices.append(f'🗑️ <b>FILE REMOVED:</b> {course_name}\n{name}\n'
+        notices.append(f'🗑️ <b>FILE REMOVED:</b>\n📚 {course_name}\n{name}\n'
                        'This item is no longer listed on Moodle.')
     return current, notices
 
@@ -776,6 +832,7 @@ async def scan_moodle(memory, notifications, session):
             return False, False
 
         files = memory['files']
+        jobs = []
         seen_courses = set()
         for course in courses:
             try:
@@ -784,19 +841,30 @@ async def scan_moodle(memory, notifications, session):
                     continue
                 seen_courses.add(course_id)
                 course_name = safe_html(course['fullname'])
+                if isinstance(notifications, CourseNotices):
+                    notifications.register(course_name, course_id)
                 sections = await fetch_data(session, MOODLE_URL, post_data={
                     "wstoken": API_TOKEN, "wsfunction": "core_course_get_contents",
                     "moodlewsrestformat": "json", "courseid": course_id
                 })
                 stored = files.get(course_id, {})
-                next_files, notices = reconcile_files(stored, sections, course_name)
+                course_jobs = []
+                next_files, notices = reconcile_files(stored, sections, course_name, course_jobs,
+                                                      len(notifications))
+                jobs.extend(course_jobs)
             except Exception as exc:
                 print(f"⚠️ Course file scan skipped ({type(exc).__name__}); retained prior state.")
                 continue
             if next_files != stored:
-                files[course_id] = next_files
                 updates_found = True
+            if next_files != stored or course_jobs:
+                files[course_id] = next_files
             notifications.extend(notices)
+
+        # Refresh fingerprints only after validating every course. Jobs hold a
+        # reference to the fresh state, including when a backfill is the only edit.
+        if await pdf_changes.process(jobs, notifications, session, SITE_URL, API_TOKEN):
+            updates_found = True
 
         return updates_found, True
     except Exception as e:
@@ -882,18 +950,7 @@ async def scan_grades(memory, notifications, session):
 # 8. MESSAGE HELPERS + MAIN
 # ==========================================
 def chunk_messages(notifs):
-    messages_to_send = []
-    current_msg = f"🤖 <b>Moodle Monitor v{__version__}</b>\n\n"
-    separator = "\n\n〰️〰️〰️〰️〰️〰️〰️〰️〰️〰️\n\n"
-    for notif in notifs:
-        if len(current_msg) + len(notif) + len(separator) > 3900:
-            messages_to_send.append(current_msg)
-            current_msg = f"🤖 <b>Moodle Monitor v{__version__} (Cont.)</b>\n\n" + notif
-        else:
-            if current_msg.endswith("\n\n"): current_msg += notif
-            else: current_msg += separator + notif
-    messages_to_send.append(current_msg)
-    return messages_to_send
+    return cards.pack(notifs)
 
 async def run_list_courses(session):
     print("📚 list-courses mode")
@@ -957,7 +1014,7 @@ async def main():
             "grades": json.loads(json.dumps(memory["grades"])),
         }
 
-        n_moodle, n_timetable, n_deadlines = [], [], []
+        n_moodle, n_timetable, n_deadlines = CourseNotices(), [], CourseNotices()
         results = await asyncio.gather(
             scan_moodle(memory, n_moodle, session),
             scan_timetable(memory, n_timetable, session),
@@ -1014,7 +1071,9 @@ async def main():
         # Broadcasts — healthy scanners only
         group_notifs = (n_moodle if moodle_ok else []) + (n_timetable if timetable_ok else []) + (n_deadlines if deadlines_ok else [])
         if group_notifs:
-            chunks = chunk_messages(group_notifs)
+            labeled = await label_courses(group_notifs, memory['timetable'],
+                                          n_moodle.ids | n_deadlines.ids, session)
+            chunks = chunk_messages(labeled)
             if QUIET_RUN:
                 chunks[0] += "\n\n🔍 <i>Preview mode — these normally go to the group.</i>"
                 targets = [(ADMIN_CHAT_ID, None, 'PREVIEW (admin only)')]
